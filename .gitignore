@@ -7,3 +7,55 @@ __pycache__/
 htmlcov/
 dist/
 build/
+
+# Local credentials and environment
+.env
+.env.*
+!.env.example
+
+# Caddy private state and generated certificates
+security/caddy/data/
+security/certs/
+
+# Runtime logs and local databases
+*.log
+*.db
+*.sqlite3
+
+# Python and test artifacts
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Local credentials, state, certificates and logs
+state/
+*.sqlite
+*.sqlite3
+*.db
+.env
+.env.*
+!.env.example
+security/caddy/data/
+security/certs/
+*.log
+
+# Local backups and temporary test files
+backups/
+*.backup
+
+# Local secrets and runtime data
+.env
+security/certs/
+security/caddy/data/
+security/caddy/*.crt
+security/caddy/*.key
+
+# Local Caddy configuration containing credentials
+security/caddy/Caddyfile
+
+# Local security code backups
+/security/code-backup-*/

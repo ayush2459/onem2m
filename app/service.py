@@ -1,305 +1,232 @@
-from collections import deque
-from typing import Any
+﻿from collections import deque
 from uuid import uuid4
 
-from app.config import Settings
-from app.models import (
-    CommandAcknowledgement,
-    DeviceCommand,
-    TelemetryReading,
-)
-from app.om2m_client import Om2mClient
+from app.models import DeviceCommand
+from app.store import StateStore
 
 
 class IntegrationService:
-    def __init__(self, settings: Settings, client: Om2mClient):
+    def __init__(self, settings, client, store=None, simulator_client=None):
         self.settings = settings
         self.client = client
+        self.app_client = client
+        self.simulator_client = simulator_client or client
+        self.store = store or StateStore(settings.state_db_path)
+        self._readings = deque(maxlen=500)
+        self._commands = deque(maxlen=500)
+        self._command_results = {}
 
-        self._readings: deque[TelemetryReading] = deque(maxlen=500)
-        self._commands: deque[dict[str, Any]] = deque(maxlen=500)
-        self._command_results: dict[str, dict[str, Any]] = {}
+    async def publish_simulated_reading(self, reading):
+        self.store.audit(
+            "telemetry_received",
+            reading.device_id,
+            None,
+            {"metric": reading.metric},
+        )
 
-        # Tracks commands already delivered during this process lifetime.
-        self._delivered_om2m_commands: set[str] = set()
-
-    async def publish_simulated_reading(
-        self,
-        reading: TelemetryReading,
-    ) -> dict[str, Any]:
         if self.settings.onem2m_mode == "om2m":
-            result = await self.client.create_content_instance(
+            response = await self.simulator_client.create_content_instance(
                 self.settings.onem2m_telemetry_container,
                 reading.model_dump(mode="json"),
             )
             return {
                 "accepted": True,
                 "transport": "eclipse-om2m",
-                "middleware_response": result,
+                "middleware_response": response,
             }
 
         self._readings.append(reading)
-
         return {
             "accepted": True,
             "transport": "simulator-local",
             "reading": reading.model_dump(mode="json"),
         }
 
-    async def latest_reading(self) -> TelemetryReading | None:
+    async def latest_reading(self):
         if self.settings.onem2m_mode == "om2m":
-            items = await self.client.list_content_instances(
+            items = await self.app_client.list_content_instances(
                 self.settings.onem2m_telemetry_container
             )
-
-            if not items:
-                return None
-
-            return self.client.decode_content_instance(items[0])
+            return self.app_client.decode_content_instance(items[0]) if items else None
 
         return self._readings[-1] if self._readings else None
 
-    async def send_command(
-        self,
-        command: DeviceCommand,
-    ) -> dict[str, Any]:
+    async def send_command(self, command):
         request_id = command.request_id or str(uuid4())
-        command = command.model_copy(
-            update={"request_id": request_id}
-        )
+        command = command.model_copy(update={"request_id": request_id})
         payload = command.model_dump(mode="json")
 
+        self.store.save_command(request_id, command.device_id, payload)
+
         if self.settings.onem2m_mode == "om2m":
-            result = await self.client.send_command(command)
+            response = await self.app_client.send_command(command)
             transport = "eclipse-om2m"
-            detail = "Command submitted to the OM2M command container"
         else:
-            self._commands.append({
-                **payload,
-                "status": "pending",
-            })
-            result = {
-                "queued": True,
-                "request_id": request_id,
-            }
+            if not any(x["request_id"] == request_id for x in self._commands):
+                self._commands.append({**payload, "status": "pending"})
+            response = {"queued": True, "request_id": request_id}
             transport = "simulator-local"
-            detail = "Command queued for the simulator to poll"
+
+        self.store.audit(
+            "command_submitted",
+            command.device_id,
+            request_id,
+            {"command": command.command},
+        )
 
         return {
             "accepted": True,
             "request_id": request_id,
             "device_id": command.device_id,
-            "detail": detail,
+            "detail": "Command persisted and submitted",
             "transport": transport,
-            "transport_response": result,
+            "transport_response": response,
         }
 
-    async def pending_simulator_commands(
-        self,
-        device_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+    async def pending_simulator_commands(self, device_id=None):
         if self.settings.onem2m_mode == "om2m":
-            commands = await self.client.list_content_instances(
+            # Simulator identity only needs RETRIEVE permission on commands.
+            # It must not retrieve the acknowledgement container.
+            items = await self.simulator_client.list_content_instances(
                 self.settings.onem2m_command_container,
-                limit=100,
+                100,
             )
+            output = []
 
-            acknowledgements = await self.client.list_content_instances(
-                self.settings.onem2m_acknowledgement_container,
-                limit=100,
-            )
-
-            acknowledged_ids = set()
-
-            for item in acknowledgements:
-                content = self.client.decode_content(item)
-                if content.get("request_id"):
-                    acknowledged_ids.add(content["request_id"])
-
-            pending = []
-
-            for item in commands:
-                content = self.client.decode_content(item)
-                request_id = content.get("request_id")
-                command_device = content.get("device_id")
-                resource_id = item.get("ri") or item.get("rn")
+            for item in items:
+                payload = self.simulator_client.decode_content(item)
+                request_id = payload.get("request_id")
+                command_device = payload.get("device_id")
 
                 if not request_id or not command_device:
                     continue
-
                 if device_id and command_device != device_id:
                     continue
 
-                if request_id in acknowledged_ids:
+                try:
+                    self.store.save_command(request_id, command_device, payload)
+                except ValueError:
+                    # Do not replace an existing command with conflicting content.
                     continue
 
-                if resource_id in self._delivered_om2m_commands:
-                    continue
-
-                # Validate the stored command before exposing it to the simulator.
-                parsed = DeviceCommand.model_validate(content)
-                pending.append(parsed.model_dump(mode="json"))
-
-                if resource_id:
-                    self._delivered_om2m_commands.add(resource_id)
-
-            return pending
-
-        return [
-            {
-                key: value
-                for key, value in item.items()
-                if key != "status"
-            }
-            for item in self._commands
-            if item["status"] == "pending"
-            and (
-                device_id is None
-                or item["device_id"] == device_id
-            )
-        ]
-
-    async def acknowledge_simulator_command(
-        self,
-        acknowledgement: CommandAcknowledgement,
-    ) -> dict[str, Any]:
-        if self.settings.onem2m_mode == "om2m":
-            commands = await self.client.list_content_instances(
-                self.settings.onem2m_command_container,
-                limit=100,
-            )
-
-            matching_command = None
-
-            for item in commands:
-                content = self.client.decode_content(item)
-
-                if content.get("request_id") == acknowledgement.request_id:
-                    matching_command = content
-                    break
-
-            if matching_command is None:
-                raise KeyError(acknowledgement.request_id)
-
-            if matching_command.get("device_id") != acknowledgement.device_id:
-                raise ValueError(
-                    "Acknowledgement device_id does not match the queued command"
-                )
-
-            acknowledgements = await self.client.list_content_instances(
-                self.settings.onem2m_acknowledgement_container,
-                limit=100,
-            )
-
-            for item in acknowledgements:
-                content = self.client.decode_content(item)
-
-                if content.get("request_id") == acknowledgement.request_id:
-                    raise ValueError(
-                        "This command has already been acknowledged"
+                row = self.store.command(request_id)
+                if row and row["status"] == "pending":
+                    output.append(
+                        DeviceCommand.model_validate(payload).model_dump(mode="json")
                     )
 
-            result = await self.client.send_acknowledgement(
-                acknowledgement
+            return output
+
+        return self.store.pending(device_id)
+
+    async def acknowledge_simulator_command(self, acknowledgement):
+        request_id = acknowledgement.request_id
+        row = self.store.command(request_id)
+
+        # Recover the command from OM2M if this backend has not seen it before.
+        if row is None and self.settings.onem2m_mode == "om2m":
+            items = await self.simulator_client.list_content_instances(
+                self.settings.onem2m_command_container,
+                100,
             )
 
-            return {
-                "acknowledged": True,
-                "transport": "eclipse-om2m",
-                "middleware_response": result,
-                **acknowledgement.model_dump(mode="json"),
-            }
+            for item in items:
+                payload = self.simulator_client.decode_content(item)
+                if payload.get("request_id") == request_id:
+                    self.store.save_command(
+                        request_id,
+                        acknowledgement.device_id,
+                        payload,
+                    )
+                    row = self.store.command(request_id)
+                    break
 
-        command = next(
-            (
-                item
-                for item in self._commands
-                if item["request_id"] == acknowledgement.request_id
-            ),
-            None,
-        )
+        if row is None:
+            raise KeyError(request_id)
 
-        if command is None:
-            raise KeyError(acknowledgement.request_id)
+        if row["device_id"] != acknowledgement.device_id:
+            raise ValueError("Acknowledgement device_id does not match queued command")
 
-        if command["device_id"] != acknowledgement.device_id:
-            raise ValueError(
-                "Acknowledgement device_id does not match the queued command"
-            )
+        if row["status"] != "pending":
+            raise ValueError("This command has already been acknowledged")
 
         result = acknowledgement.model_dump(mode="json")
-        self._command_results[acknowledgement.request_id] = result
-        command["status"] = acknowledgement.status
+
+        # Atomically reserve this command before contacting oneM2M.
+        self.store.reserve_acknowledgement(
+            request_id,
+            acknowledgement.device_id,
+        )
+
+        if self.settings.onem2m_mode == "om2m":
+            try:
+                # Simulator identity has CREATE permission on acknowledgements.
+                await self.simulator_client.send_acknowledgement(acknowledgement)
+            except Exception:
+                self.store.release_acknowledgement(
+                    request_id,
+                    acknowledgement.device_id,
+                )
+                raise
+
+        self.store.acknowledge(request_id, acknowledgement.device_id, result)
+        self._command_results[request_id] = result
+
+        for command in self._commands:
+            if command["request_id"] == request_id:
+                command["status"] = acknowledgement.status
 
         return {
             "acknowledged": True,
+            "transport": (
+                "eclipse-om2m"
+                if self.settings.onem2m_mode == "om2m"
+                else "simulator-local"
+            ),
             **result,
         }
 
-    async def command_status(
-        self,
-        request_id: str,
-    ) -> dict[str, Any] | None:
+    async def command_status(self, request_id):
+        row = self.store.command(request_id)
+
         if self.settings.onem2m_mode == "om2m":
-            commands = await self.client.list_content_instances(
-                self.settings.onem2m_command_container,
-                limit=100,
-            )
-
-            command = None
-
-            for item in commands:
-                content = self.client.decode_content(item)
-
-                if content.get("request_id") == request_id:
-                    command = content
-                    break
-
-            if command is None:
-                return None
-
-            acknowledgements = await self.client.list_content_instances(
+            # Application identity reads acknowledgements.
+            items = await self.app_client.list_content_instances(
                 self.settings.onem2m_acknowledgement_container,
-                limit=100,
+                100,
             )
 
-            for item in acknowledgements:
-                content = self.client.decode_content(item)
+            for item in items:
+                acknowledgement = self.app_client.decode_content(item)
+                if acknowledgement.get("request_id") == request_id:
+                    return acknowledgement
 
-                if content.get("request_id") == request_id:
-                    return content
-
+        if row:
             return {
                 "request_id": request_id,
-                "device_id": command["device_id"],
-                "command": command["command"],
-                "status": "pending",
+                "device_id": row["device_id"],
+                "status": row["status"],
+                "result": row["result"],
             }
 
-        result = self._command_results.get(request_id)
+        if self.settings.onem2m_mode == "om2m":
+            items = await self.app_client.list_content_instances(
+                self.settings.onem2m_command_container,
+                100,
+            )
 
-        if result:
-            return result
+            for item in items:
+                payload = self.app_client.decode_content(item)
+                if payload.get("request_id") == request_id:
+                    return {
+                        "request_id": request_id,
+                        "device_id": payload["device_id"],
+                        "status": "pending",
+                    }
 
-        command = next(
-            (
-                item
-                for item in self._commands
-                if item["request_id"] == request_id
-            ),
-            None,
-        )
+        return None
 
-        if command is None:
-            return None
-
-        return {
-            "request_id": request_id,
-            "device_id": command["device_id"],
-            "status": command["status"],
-        }
-
-    def status(self) -> dict[str, Any]:
+    def status(self):
         return {
             "mode": self.settings.onem2m_mode,
             "middleware": (
@@ -309,14 +236,9 @@ class IntegrationService:
             ),
             "telemetry_container": self.settings.onem2m_telemetry_container,
             "command_container": self.settings.onem2m_command_container,
-            "acknowledgement_container": (
-                self.settings.onem2m_acknowledgement_container
-            ),
+            "acknowledgement_container": self.settings.onem2m_acknowledgement_container,
             "local_readings": len(self._readings),
             "local_commands": len(self._commands),
-            "pending_commands": sum(
-                1
-                for item in self._commands
-                if item["status"] == "pending"
-            ),
+            "durable_state": True,
         }
+

@@ -1,6 +1,8 @@
-
+﻿
 import base64
 import json
+import ssl
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,26 +22,28 @@ class Om2mError(RuntimeError):
 
 
 class Om2mClient:
-    """HTTP client for communicating with an Eclipse oneM2M CSE."""
+    """HTTPS client for communicating with an Eclipse oneM2M CSE."""
 
     def __init__(
         self,
         settings: Settings,
         transport: httpx.AsyncBaseTransport | None = None,
+        originator: str | None = None,
     ):
         self.settings = settings
         self.transport = transport
+        self.originator = originator or settings.onem2m_originator
 
     def _headers(self) -> dict[str, str]:
         """Build common HTTP headers for oneM2M requests."""
 
         headers = {
-            "X-M2M-Origin": self.settings.onem2m_originator,
+            "X-M2M-Origin": self.originator,
             "Accept": "application/json",
             "Content-Type": self.settings.onem2m_content_type,
         }
 
-        # Add Basic Authentication only when a username is configured.
+        # Optional HTTP Basic Authentication.
         if self.settings.onem2m_username:
             credentials = (
                 f"{self.settings.onem2m_username}:"
@@ -59,6 +63,35 @@ class Om2mClient:
 
         return f"{base}/{cse}/{container}"
 
+    def _verify_setting(self) -> bool | ssl.SSLContext:
+        """Return a TLS context that verifies the configured OM2M CA."""
+
+        ca_cert = self.settings.onem2m_tls_ca_cert
+
+        if not ca_cert:
+            return True
+
+        certificate_path = Path(ca_cert)
+
+        if not certificate_path.is_absolute():
+            certificate_path = Path.cwd() / certificate_path
+
+        if not certificate_path.is_file():
+            raise Om2mError(
+                f"OM2M TLS CA certificate not found: {certificate_path}"
+            )
+
+        return ssl.create_default_context(cafile=str(certificate_path))
+
+    def _client(self) -> httpx.AsyncClient:
+        """Create an HTTP client with TLS verification enabled."""
+
+        return httpx.AsyncClient(
+            transport=self.transport,
+            timeout=10.0,
+            verify=self._verify_setting(),
+        )
+
     async def create_content_instance(
         self,
         container: str,
@@ -76,10 +109,7 @@ class Om2mClient:
             }
         }
 
-        async with httpx.AsyncClient(
-            transport=self.transport,
-            timeout=10.0,
-        ) as client:
+        async with self._client() as client:
             response = await client.post(
                 f"{self._url(container)}/",
                 headers={
@@ -114,12 +144,10 @@ class Om2mClient:
             "lim": str(limit),
         }
 
-        async with httpx.AsyncClient(
-            transport=self.transport,
-            timeout=10.0,
-        ) as client:
+        async with self._client() as client:
             response = await client.get(
-                f"{self._url(container)}?{httpx.QueryParams(params)}",
+                self._url(container),
+                params=params,
                 headers=self._headers(),
             )
 
@@ -152,7 +180,7 @@ class Om2mClient:
     def decode_content(
         item: dict[str, Any],
     ) -> dict[str, Any]:
-        """Decode the JSON object stored in a oneM2M Content Instance."""
+        """Decode JSON stored in a oneM2M Content Instance."""
 
         root = item.get("m2m:cin", item)
         content = root.get("con", root)
@@ -212,3 +240,6 @@ class Om2mClient:
                 "source": "eclipse-om2m",
             }
         )
+
+
+

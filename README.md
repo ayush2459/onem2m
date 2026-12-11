@@ -95,3 +95,8 @@ Resource paths, authentication headers, and payload format vary by OM2M version 
 ```
 
 The tests use a mock OM2M transport and local simulator; no external middleware is required.
+
+
+## Security hardening
+
+See [docs/security-deployment.md](docs/security-deployment.md). Provision a device key before starting the simulator. Do not commit `.env`, state databases, Caddy `/data`, or private keys.

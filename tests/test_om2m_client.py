@@ -35,3 +35,26 @@ async def test_om2m_errors_are_reported():
     client = Om2mClient(Settings(_env_file=None), transport=httpx.MockTransport(handler))
     with pytest.raises(Om2mError):
         await client.create_content_instance("Telemetry", {"value": 1})
+
+def test_custom_originator_is_used_in_oneM2M_headers():
+    settings = Settings(_env_file=None)
+
+    app_client = Om2mClient(
+        settings,
+        originator=settings.onem2m_app_originator,
+    )
+    simulator_client = Om2mClient(
+        settings,
+        originator=settings.onem2m_simulator_originator,
+    )
+
+    assert app_client._headers()["X-M2M-Origin"] == "CAE199350013"
+    assert simulator_client._headers()["X-M2M-Origin"] == "CAE936383615"
+    assert app_client._headers()["X-M2M-Origin"] != simulator_client._headers()["X-M2M-Origin"]
+
+
+def test_default_originator_remains_backward_compatible():
+    settings = Settings(_env_file=None)
+    client = Om2mClient(settings)
+
+    assert client._headers()["X-M2M-Origin"] == settings.onem2m_originator
